@@ -16,6 +16,9 @@ KEYWORDS = {
     "AI오케스트레이션": ["AI 오케스트레이션", "AI Agent", "AI 에이전트",
                     "MLOps", "LLMOps", "RAG", "LangChain"],
     "AX/DX": ["AX", "AI 전환", "디지털전환", "DX"],
+    # CRM 플랫폼·비즈니스 분석 직군. "BA" 단독은 너무 짧아 오탐이 많으므로 넣지 않는다.
+    "CRM/BA": ["Salesforce", "세일즈포스", "SFDC",
+               "Business Analyst", "비즈니스 애널리스트", "CRM"],
 }
 
 # 키워드 -> 직군 역매핑 (예: "M&A" -> "IBD")
@@ -53,7 +56,7 @@ MY_SKILLS = ["CPA", "CFA", "Python", "SQL", "머신러닝", "신용평가", "크
 CATEGORY_WEIGHTS = {
     "IBD": 3, "애널리스트": 3, "증권": 3,
     "CFA": 2, "컨설팅": 2, "AI": 2,
-    "AI오케스트레이션": 1, "AX/DX": 1,
+    "AI오케스트레이션": 1, "AX/DX": 1, "CRM/BA": 2,
 }
 
 # 4. 노이즈 필터: 공고 제목에 이 단어가 들어있으면 수집에서 제외
