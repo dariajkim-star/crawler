@@ -48,6 +48,10 @@ NET_CHECK_URLS = ("https://www.saramin.co.kr", "https://www.work24.go.kr")
 NET_WAIT_MAX_SEC = 30 * 60  # 네트워크를 최대 30분까지 기다린다
 NET_WAIT_INTERVAL = 30
 
+# 슬랙 전송 재시도. 끊김은 대개 일시적이라 몇 번 더 두드려 본다.
+SLACK_ATTEMPTS = 3
+SLACK_RETRY_WAIT = 20
+
 _lock_fp = None  # 잠금 핸들 — 프로세스가 끝날 때까지 살려둬야 한다
 
 
@@ -234,41 +238,75 @@ def fmt_job(r, extra=""):
     return f"• {star}<{r['링크']}|{r['공고 이름'][:60]}> — {r['회사 이름']} [{r['직군']}]{extra}"
 
 
-def send_slack(text):
-    # 1순위: 웹훅 (만료 없음)
+def send_slack(text, attempts=SLACK_ATTEMPTS):
+    """슬랙으로 보낸다. 성공하면 True.
+
+    이 함수는 어떤 경우에도 예외를 올려보내지 않는다. 수집은 멀쩡히 끝났는데
+    알림 한 번 실패한 것 때문에 실행 전체가 '실패'로 기록되면, completed_today()가
+    False가 되어 같은 날 17:30 재시도가 멀쩡한 결과를 처음부터 다시 긁는다.
+    (2026-12-11 확인: 알림이 main()의 마지막 줄이라 여기서 터지면 그대로 전파됐다)
+
+    끊김·타임아웃·5xx·429는 일시적이므로 쉬고 다시 시도한다. 그 밖의 4xx는
+    웹훅이 폐기된 경우라 다시 해봐야 똑같으므로 즉시 포기한다.
+    """
+    # 1순위: 웹훅 (만료 없음). 2순위: 토큰 (chat.postMessage)
     url = get_webhook_url()
-    if url:
-        res = requests.post(url, json={"text": text}, timeout=10)
-        print(f"슬랙 전송(웹훅): {res.status_code}")
-        return res.status_code == 200
+    token = channel = ""
+    if not url:
+        try:
+            token, channel = get_token_and_channel()
+        except Exception as e:
+            # auth.test도 네트워크를 탄다 — 여기서 터지면 보낼 길이 없다
+            print(f"슬랙 토큰 확인 실패: {type(e).__name__}: {e}", flush=True)
+    if not url and not (token and channel):
+        print("슬랙 미설정 -> 알림 생략 (slack_webhook.txt 또는 slack_token.txt 필요)",
+              flush=True)
+        return False
 
-    # 2순위: 토큰 (chat.postMessage)
-    token, channel = get_token_and_channel()
-    if token and channel:
-        res = requests.post("https://slack.com/api/chat.postMessage",
-                            headers={"Authorization": f"Bearer {token}"},
-                            json={"channel": channel, "text": text},
-                            timeout=10).json()
-        print(f"슬랙 전송(토큰): ok={res.get('ok')} error={res.get('error', '')}")
-        return bool(res.get("ok"))
+    for i in range(1, attempts + 1):
+        retry = True
+        try:
+            if url:
+                res = requests.post(url, json={"text": text}, timeout=15)
+                code = res.status_code
+                print(f"슬랙 전송(웹훅) {i}/{attempts}: {code} {res.text[:60]}",
+                      flush=True)
+                if code == 200:
+                    return True
+                retry = code >= 500 or code == 429
+            else:
+                res = requests.post("https://slack.com/api/chat.postMessage",
+                                    headers={"Authorization": f"Bearer {token}"},
+                                    json={"channel": channel, "text": text},
+                                    timeout=15).json()
+                err = res.get("error", "")
+                print(f"슬랙 전송(토큰) {i}/{attempts}: "
+                      f"ok={res.get('ok')} error={err}", flush=True)
+                if res.get("ok"):
+                    return True
+                # 토큰·채널이 틀린 것은 재시도로 풀리지 않는다
+                retry = err in ("ratelimited", "service_unavailable", "fatal_error")
+        except Exception as e:
+            print(f"슬랙 전송 {i}/{attempts} 예외: {type(e).__name__}: {e}", flush=True)
 
-    print("슬랙 미설정 -> 알림 생략 (slack_webhook.txt 또는 slack_token.txt 필요)")
+        if not retry:
+            break
+        if i < attempts:
+            time.sleep(SLACK_RETRY_WAIT)
+
+    log_run("알림 전송 실패 — 슬랙으로 보내지 못했습니다 (수집 결과와 무관)")
     return False
 
 
-def main(dry=False):
-    import pandas as pd
+def build_report(merged):
+    """수집 결과로 슬랙 메시지 본문을 만든다.
 
+    이력 적재·스코어링·JD 조회가 모두 여기 들어있다. 전부 '보고'에 속하는
+    일이고, 이 시점에 수집물은 이미 all_jobs.csv/json으로 저장돼 있다.
+    """
     import history
     import jd_match
     from scoring import score_job
-
-    # 1. 크롤링 (--dry면 기존 all_jobs.json 재사용)
-    if dry:
-        merged = pd.read_json(ALL_JOBS)
-    else:
-        import run_all
-        merged = run_all.main()
 
     # 2. 이력 DB 적재 -> 신규 공고/처음 보는 회사
     new_links, new_companies = history.ingest(merged)
@@ -323,7 +361,43 @@ def main(dry=False):
         lines.append(fmt_job(r, extra))
 
     lines.append("\n대시보드 → http://localhost:8010")
-    send_slack("\n".join(lines))
+    return "\n".join(lines)
+
+
+def send_report(merged):
+    """수집 결과를 슬랙으로 보고한다. 성공하면 True.
+
+    보고는 수집과 분리돼 있다. 여기서 무엇이 터지든 수집물은 이미 디스크에
+    있으므로 실행을 '실패'로 되돌리지 않는다. 메시지 조립이 깨진 경우에도
+    '몇 건 모았다'는 한 줄은 살려 보낸다 — 그날의 신호가 통째로 사라지는
+    것보다 낫다.
+    """
+    try:
+        text = build_report(merged)
+    except Exception:
+        traceback.print_exc()
+        log_run("보고 생성 실패 — 수집 결과는 정상 저장됨")
+        n = len(merged) if merged is not None else 0
+        return send_slack(
+            f":briefcase: *JobScope 수집 {n:,}건 완료* "
+            f"({time.strftime('%Y-%m-%d %H:%M')})\n"
+            ":warning: 상세 보고를 만들지 못했습니다. 수집물은 정상입니다.\n"
+            "대시보드 → http://localhost:8010")
+    return send_slack(text)
+
+
+def main(dry=False):
+    import pandas as pd
+
+    # 1. 수집 — 이 단계가 터지는 것만 '실패'다. (--dry면 기존 결과 재사용)
+    if dry:
+        merged = pd.read_json(ALL_JOBS)
+    else:
+        import run_all
+        merged = run_all.main()
+
+    # 2. 보고 — 알림이 실패해도 수집은 성공이다. 결과만 받아서 호출자에게 넘긴다.
+    merged.attrs["notified"] = send_report(merged)
     return merged
 
 
@@ -350,11 +424,18 @@ if __name__ == "__main__":
     log_run("시작" + (" (--dry)" if dry else ""))
     try:
         merged = main(dry=dry)
-        log_run(f"완료 — {len(merged):,}건 저장" if merged is not None else "완료")
     except Exception:
-        # 크롤링이 터져도 슬랙으로 알림
+        # 수집이 터진 경우. 이것만 '실패'로 기록한다.
         err = traceback.format_exc()
         print(err)
         log_run("실패 — " + err.strip().splitlines()[-1][:200])
         send_slack(f":rotating_light: *JobScope 크롤링 실패*\n```{err[-500:]}```")
         raise
+
+    if merged is None:
+        log_run("완료")
+    else:
+        # 알림 실패는 꼬리말로만 남긴다. 첫 낱말이 '완료'라야 completed_today()가
+        # 오늘 몫을 끝낸 것으로 보고 17:30 재시도를 건너뛴다.
+        tail = "" if merged.attrs.get("notified") else " (슬랙 알림 실패 — 수집은 정상)"
+        log_run(f"완료 — {len(merged):,}건 저장{tail}")
