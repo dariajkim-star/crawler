@@ -7,6 +7,8 @@
 
 import os
 import shutil
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +30,76 @@ BACKUP_DIR = BASE_DIR / "backups"
 # 소스 하나만 살아남아도 통합 파일이 그 크기로 교체되던 문제를 막는다.
 SHRINK_GUARD_RATIO = 0.5
 BACKUP_KEEP = 7  # 통합 파일 백업 보관 개수
+
+# ── 실행 시간 예산 (절전 동결 방어) ───────────────────
+#
+# PC가 절전·최대절전에 들어가면 이 프로세스는 그 자리에서 얼어붙고, 깨어나면
+# 아무 일도 없던 것처럼 남은 수집을 이어서 마치고 저장한다. 그 결과물은
+# 동결 전에 받은 공고와 깨어난 뒤에 받은 공고가 섞인 물건이고, '오늘마감'처럼
+# 상대적인 마감일은 동결된 날짜 기준으로 계산돼 전부 어긋난다.
+#
+# 2026-12-02 10:30에 시작한 실행이 12-09 10:07에 "완료 — 10,123건"으로 저장됐다.
+# 그 기록 때문에 그날 10:30 정기 실행과 17:30 재시도까지 '오늘 이미 완주함'으로
+# 건너뛰었다. 12-03~12-09, 이레 동안 수집이 한 번도 갱신되지 않았다.
+# 11-22 10:32 → 11-24 09:47(이틀)도 같은 사고다.
+#
+# 정상 실행은 관측된 가장 긴 것이 2시간 58분이었다(키워드 51개). 예산을 넘기면
+# 모은 것을 버리고 비켜서, 다음 예약 시각이 처음부터 새로 수집하게 한다.
+# 낡은 결과를 남기는 것보다 그날 한 번 빠지는 게 싸다.
+MAX_RUN_HOURS = float(os.environ.get("MAX_RUN_HOURS", "6"))
+
+# 체크포인트 사이가 이만큼 비면 그 사이 PC가 잠든 것으로 본다. 키워드 하나는
+# 아무리 느려도 몇 분이라, 15분 공백은 수집이 느린 것으로 설명되지 않는다.
+FREEZE_GAP_SEC = 15 * 60
+
+_clock_lock = threading.Lock()
+_run_started = None   # 수집 시작 시각
+_last_tick = None     # 마지막 체크포인트 시각
+_frozen_sec = 0.0     # 공백으로 날아간 시간 합계
+
+
+class RunExpired(RuntimeError):
+    """실행이 시간 예산을 넘겼다 — 모은 것을 저장하지 않고 버린다."""
+
+
+def start_clock():
+    """수집 시작 시점을 기록한다. main() 맨 앞에서 한 번 부른다."""
+    global _run_started, _last_tick, _frozen_sec
+    with _clock_lock:
+        _run_started = _last_tick = time.time()
+        _frozen_sec = 0.0
+
+
+def checkpoint(label):
+    """수집 중간중간 부른다. 예산을 넘겼으면 RunExpired를 던진다.
+
+    동결 여부는 '직전 체크포인트와의 간격'으로 알아본다. 다만 간격만으로는
+    중단하지 않는다 — 30분 졸다 깬 것은 결과를 버릴 이유가 못 되고, 간격은
+    왜 예산을 넘겼는지 로그에 설명을 남기는 용도다. 버리는 기준은 총 경과다.
+
+    소스 5개가 각자 스레드에서 부르므로 갱신은 잠금 안에서 한다.
+    """
+    global _last_tick, _frozen_sec
+    if _run_started is None:   # start_clock() 없이 쓰면 아무 일도 하지 않는다
+        return
+    now = time.time()
+    with _clock_lock:
+        gap = now - _last_tick
+        _last_tick = now
+        if gap > FREEZE_GAP_SEC:
+            _frozen_sec += gap
+            print(f"[시계] {label} 직전 {gap / 60:.0f}분 공백 — PC 절전 추정 "
+                  f"(누적 {_frozen_sec / 60:.0f}분)", flush=True)
+        elapsed = now - _run_started
+        frozen = _frozen_sec
+
+    if elapsed > MAX_RUN_HOURS * 3600:
+        raise RunExpired(
+            f"수집 시작 후 {elapsed / 3600:.1f}시간이 지났습니다 "
+            f"(예산 {MAX_RUN_HOURS:g}시간, 그중 절전 추정 {frozen / 3600:.1f}시간). "
+            f"지금 저장하면 오래된 수집분과 방금 수집분이 섞이므로 버립니다. "
+            f"다음 예약 시각에 처음부터 새로 수집합니다."
+        )
 
 # 통합 파일에 들어갈 공통 컬럼
 COMMON_COLS = ["출처", "직군", "검색어", "공고 이름", "회사 이름", "회사 위치",
@@ -111,7 +183,9 @@ def run_source(name, module, filename):
         # 목록을 41번 받아 낭비되고, 첫 키워드가 전체를 선점해 직군이 오분류된다.
         # 목록을 한 번만 받고 직군은 크롤러가 제목 매칭으로 채운다.
         try:
+            checkpoint(f"{name} 목록 수집")
             rows = module.crawling_data(max_pages=MAX_PAGES)
+            checkpoint(f"{name} 목록 수집 직후")
             print(f"[{name}] 목록 1회 수집 완료 (키워드 검색 미지원 사이트)", flush=True)
         except Exception as e:
             failed = len(ALL_KEYWORDS)
@@ -120,6 +194,8 @@ def run_source(name, module, filename):
         for i, kw in enumerate(ALL_KEYWORDS, 1):
             # 사이트가 일시적으로 응답하지 않아도(타임아웃 등) 키워드 하나만 건너뛰고 계속 진행
             try:
+                # 키워드마다 시계를 본다. 동결된 채 깨어나면 여기서 걸러진다.
+                checkpoint(f"{name} '{kw}'")
                 rows.extend(module.crawling_data(kw, max_pages=MAX_PAGES))
                 # 병렬 실행 시 tqdm 진행바가 섞여 보이므로, 읽기 쉬운 완료 로그를 따로 남김
                 print(f"[{name}] '{kw}' 완료 ({i}/{len(ALL_KEYWORDS)})", flush=True)
@@ -156,6 +232,8 @@ def main(force_write=None):
     if force_write is None:
         force_write = os.environ.get("FORCE_WRITE", "").strip() not in ("", "0")
 
+    start_clock()
+
     # 소스들을 병렬로 (같은 사이트에 동시 요청하는 게 아니므로 각 사이트 부담은 동일)
     with ThreadPoolExecutor(max_workers=len(SOURCES)) as pool:
         futures = {pool.submit(run_source, name, module, filename): name
@@ -168,6 +246,10 @@ def main(force_write=None):
                 failures[name] = failed
                 counts[name] = len(df)
                 frames.append(df)
+            except RunExpired:
+                # 시간 예산 초과는 소스 하나의 실패가 아니라 실행 전체의 중단이다.
+                # 남은 스레드들도 각자 다음 체크포인트에서 같이 빠져나온다.
+                raise
             except Exception as e:
                 failures[name] = len(ALL_KEYWORDS)  # 통째로 실패 = 전 키워드 실패
                 counts[name] = 0
@@ -219,6 +301,10 @@ def main(force_write=None):
             f"소스 차단이나 부분 실패가 의심됩니다. 키워드 실패: {failures}. "
             f"의도한 결과라면 FORCE_WRITE=1 로 다시 실행하세요."
         )
+
+    # 저장 직전 마지막 관문. 수집은 예산 안에 끝났어도 통합·스코어링 도중에
+    # 잠들었다 깨어난 경우가 있어서, 파일에 손대기 전에 한 번 더 본다.
+    checkpoint("저장 직전")
 
     backup_previous()
     print(f"통합 {len(merged)}건 저장", flush=True)

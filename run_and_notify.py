@@ -165,8 +165,9 @@ def crawl_in_progress():
 def last_run_status():
     """crawl_history.log에서 마지막 '실행'의 (날짜, 상태)를 읽는다.
 
-    상태는 '완료' | '실패' | '시작'(종료 기록 없이 끊김) 중 하나.
-    '건너뜀'·'경고'는 실행이 아니므로 건너뛰고 더 거슬러 올라간다.
+    상태는 '완료' | '실패' | '중단'(시간 예산 초과로 스스로 버림) |
+    '시작'(종료 기록 없이 끊김) 중 하나.
+    '건너뜀'·'경고'·'알림'은 실행이 아니므로 건너뛰고 더 거슬러 올라간다.
     """
     if not RUN_LOG.exists():
         return None, None
@@ -179,7 +180,7 @@ def last_run_status():
         if not m:
             continue
         day, word = m.group(1), m.group(2)
-        for state in ("완료", "실패", "시작"):
+        for state in ("완료", "실패", "중단", "시작"):
             if word.startswith(state):
                 return day, state
     return None, None
@@ -424,7 +425,20 @@ if __name__ == "__main__":
     log_run("시작" + (" (--dry)" if dry else ""))
     try:
         merged = main(dry=dry)
-    except Exception:
+    except Exception as exc:
+        # 시간 예산 초과는 수집이 터진 게 아니라, 동결로 낡아버린 결과를 스스로
+        # 버린 것이다. '실패'로 적으면 원인이 코드에 있는 것처럼 읽히고, 다음
+        # 실행의 중단 감지도 헷갈린다. 따로 '중단'으로 적는다.
+        try:
+            from run_all import RunExpired
+        except Exception:
+            RunExpired = ()   # run_all을 못 불러오는 상황이면 비교를 건너뛴다
+        if isinstance(exc, RunExpired):
+            print(exc, flush=True)
+            log_run("중단 — " + str(exc).strip()[:200])
+            send_slack(f":hourglass_flowing_sand: *JobScope 크롤링 중단*\n{exc}")
+            sys.exit(1)
+
         # 수집이 터진 경우. 이것만 '실패'로 기록한다.
         err = traceback.format_exc()
         print(err)
