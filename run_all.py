@@ -52,6 +52,21 @@ MAX_RUN_HOURS = float(os.environ.get("MAX_RUN_HOURS", "6"))
 # 아무리 느려도 몇 분이라, 15분 공백은 수집이 느린 것으로 설명되지 않는다.
 FREEZE_GAP_SEC = 15 * 60
 
+# ── 소스가 조용히 쪼그라드는 것을 잡는 두 지표 ─────────
+#
+# 2026-12-11 22시 실행에서 LinkedIn이 1,746 → 951건으로 반토막 났는데 키워드
+# 실패는 0건으로 집계됐다. 원인은 LinkedIn의 속도 제한이었다(로그에 HTTP 429가
+# 200회, '오류로 중단'이 41회). fetch_page가 재시도를 소진하면 crawling_data는
+# 그때까지 모은 것만 들고 정상 종료한다 — 예외가 아니라 '빈손 성공'이라서
+# failed 카운트에 잡히지 않고 아무 경고도 뜨지 않았다.
+#
+# 기존 관문으로는 안 걸린다. dead_sources는 소스 전체가 0건일 때만 걸리고,
+# 전체 급감 가드(0.5)는 이번 경우가 직전의 89%여서 통과했다. 0.7로 올려도 못 잡는다.
+# 그래서 '소스별'로, 그리고 '키워드별'로 따로 본다.
+EMPTY_KEYWORD_WARN_RATIO = 0.15  # 키워드의 이 비율 이상이 0건이면 경고
+SOURCE_DROP_WARN_RATIO = 0.35    # 직전 실행 대비 이만큼 줄면 경고
+SOURCE_DROP_MIN_PREV = 100       # 직전이 이보다 적은 소스는 변동폭이 커서 제외
+
 _clock_lock = threading.Lock()
 _run_started = None   # 수집 시작 시각
 _last_tick = None     # 마지막 체크포인트 시각
@@ -126,6 +141,24 @@ def previous_row_count():
         return 0
 
 
+def previous_source_counts():
+    """직전 all_jobs.csv의 출처별 건수. 없거나 못 읽으면 빈 dict.
+
+    저장으로 덮어쓰기 전에 불러야 한다. 비교 대상이 '통합·필터를 거친 최종
+    결과'이므로, 현재 쪽도 merged에서 세어야 같은 기준이 된다.
+    """
+    p = BASE_DIR / "all_jobs.csv"
+    if not p.exists():
+        return {}
+    try:
+        prev = pd.read_csv(p, usecols=["출처"])
+    except Exception as e:
+        print(f"직전 출처별 건수를 읽지 못했습니다 ({type(e).__name__}) — 급감 비교 생략",
+              flush=True)
+        return {}
+    return {str(k): int(v) for k, v in prev["출처"].value_counts().items()}
+
+
 def backup_previous():
     """직전 통합 파일을 사본으로 남기고 오래된 백업을 정리.
 
@@ -173,47 +206,67 @@ def safe_score(row):
 def run_source(name, module, filename):
     """크롤러 모듈 하나를 전체 키워드로 실행하고 소스별 파일 저장.
 
-    반환: (DataFrame, 실패한 키워드 수)
+    반환: (DataFrame, 통계 dict)
+      failed    예외로 실패한 키워드 수
+      empty     예외는 없었지만 한 건도 못 받은 키워드 수 (속도제한의 흔적)
+      attempted 시도한 키워드 수
     """
     rows = []
     failed = 0
+    empty = 0
+    attempted = 0
 
     if not getattr(module, "SUPPORTS_KEYWORD_SEARCH", True):
         # 사이트가 키워드 검색을 지원하지 않는 경우(피플앤잡): 키워드마다 돌면 같은
         # 목록을 41번 받아 낭비되고, 첫 키워드가 전체를 선점해 직군이 오분류된다.
         # 목록을 한 번만 받고 직군은 크롤러가 제목 매칭으로 채운다.
+        attempted = 1
         try:
             checkpoint(f"{name} 목록 수집")
             rows = module.crawling_data(max_pages=MAX_PAGES)
             checkpoint(f"{name} 목록 수집 직후")
+            if not rows:
+                empty = 1
             print(f"[{name}] 목록 1회 수집 완료 (키워드 검색 미지원 사이트)", flush=True)
         except Exception as e:
             failed = len(ALL_KEYWORDS)
+            empty = 1
             print(f"[{name}] 목록 수집 실패 ({type(e).__name__}: {e})", flush=True)
     else:
         for i, kw in enumerate(ALL_KEYWORDS, 1):
+            attempted += 1
             # 사이트가 일시적으로 응답하지 않아도(타임아웃 등) 키워드 하나만 건너뛰고 계속 진행
             try:
                 # 키워드마다 시계를 본다. 동결된 채 깨어나면 여기서 걸러진다.
                 checkpoint(f"{name} '{kw}'")
+                before = len(rows)
                 rows.extend(module.crawling_data(kw, max_pages=MAX_PAGES))
+                got = len(rows) - before
+                # 예외 없이 0건으로 끝난 키워드. 속도 제한에 걸리면 이 모양이 된다.
+                if got == 0:
+                    empty += 1
                 # 병렬 실행 시 tqdm 진행바가 섞여 보이므로, 읽기 쉬운 완료 로그를 따로 남김
-                print(f"[{name}] '{kw}' 완료 ({i}/{len(ALL_KEYWORDS)})", flush=True)
+                print(f"[{name}] '{kw}' 완료 ({i}/{len(ALL_KEYWORDS)}) {got}건", flush=True)
             except Exception as e:
                 failed += 1
                 print(f"[{name}] '{kw}' 실패 → 건너뜀 ({type(e).__name__}: {e})", flush=True)
         if failed:
             print(f"[{name}] 키워드 {failed}/{len(ALL_KEYWORDS)}개 실패", flush=True)
+        if empty:
+            print(f"[{name}] 키워드 {empty}/{attempted}개가 0건 — 속도제한·차단 의심",
+                  flush=True)
+
+    stats = {"failed": failed, "empty": empty, "attempted": attempted}
 
     df = pd.DataFrame(rows)
     if df.empty:
         print(f"[{name}] 수집된 공고 없음", flush=True)
-        return df, failed
+        return df, stats
 
     df = dedup_by_link(df, name)
     if df.empty:
         print(f"[{name}] 링크 있는 공고 없음", flush=True)
-        return df, failed
+        return df, stats
     df["직군"] = df["검색어"].map(KEYWORD_TO_CATEGORY).fillna("기타")
     df["출처"] = name  # 소스별 파일에도 출처가 들어가도록 저장 전에 붙인다
     print(f"[{name}] {len(df)}건 수집", flush=True)
@@ -221,7 +274,7 @@ def run_source(name, module, filename):
     df.to_csv(BASE_DIR / f"{filename}.csv", index=False, encoding="utf-8-sig")
     df.to_json(BASE_DIR / f"{filename}.json", orient="records", force_ascii=False, indent=2)
 
-    return df, failed
+    return df, stats
 
 
 def main(force_write=None):
@@ -238,12 +291,13 @@ def main(force_write=None):
     with ThreadPoolExecutor(max_workers=len(SOURCES)) as pool:
         futures = {pool.submit(run_source, name, module, filename): name
                    for name, module, filename in SOURCES}
-        frames, failures, counts = [], {}, {}
+        frames, failures, counts, sparse_stats = [], {}, {}, {}
         for f, name in futures.items():
             # 소스 하나가 통째로 죽어도 나머지 소스가 모은 결과는 살린다
             try:
-                df, failed = f.result()
-                failures[name] = failed
+                df, st = f.result()
+                failures[name] = st["failed"]
+                sparse_stats[name] = (st["empty"], st["attempted"])
                 counts[name] = len(df)
                 frames.append(df)
             except RunExpired:
@@ -252,6 +306,7 @@ def main(force_write=None):
                 raise
             except Exception as e:
                 failures[name] = len(ALL_KEYWORDS)  # 통째로 실패 = 전 키워드 실패
+                sparse_stats[name] = (len(ALL_KEYWORDS), len(ALL_KEYWORDS))
                 counts[name] = 0
                 print(f"[{name}] 소스 전체 실패 → 제외 ({type(e).__name__}: {e})", flush=True)
 
@@ -260,6 +315,15 @@ def main(force_write=None):
     dead = [n for n, _, _ in SOURCES if counts.get(n, 0) == 0]
     if dead:
         print(f"경고: 소스 {', '.join(dead)} 가 한 건도 수집하지 못했습니다", flush=True)
+
+    # 키워드 단위 0건 감지. 소스는 살아 있는데 상당수 키워드가 빈손으로 끝나는
+    # 경우를 잡는다 — 속도 제한에 걸리면 예외가 없어 이 모양으로만 드러난다.
+    sparse = {}
+    for n, (e, a) in sparse_stats.items():
+        if a and n not in dead and e / a >= EMPTY_KEYWORD_WARN_RATIO:
+            sparse[n] = (e, a)
+            print(f"경고: {n} 키워드 {e}/{a}개({e / a:.0%})가 0건 — 속도제한·차단 의심",
+                  flush=True)
 
     frames = [df for df in frames if not df.empty]
     if not frames:
@@ -293,6 +357,19 @@ def main(force_write=None):
 
     print(merged["출처"].value_counts(), flush=True)
 
+    # 소스별 급감 감지. 전체 급감 가드는 한 소스가 반토막 나도 총량이 크게
+    # 안 줄면 통과하므로, 소스마다 직전 실행과 견준다. 저장을 막지는 않는다 —
+    # 한 소스가 주저앉았다고 나머지 넷이 새로 모은 것을 버릴 이유는 없다.
+    prev_src = previous_source_counts()
+    cur_src = {str(k): int(v) for k, v in merged["출처"].value_counts().items()}
+    shrunk = {}
+    for n in prev_src:
+        p, c = prev_src[n], cur_src.get(n, 0)
+        if p >= SOURCE_DROP_MIN_PREV and c < p * (1 - SOURCE_DROP_WARN_RATIO):
+            shrunk[n] = (p, c)
+            print(f"경고: {n} 수집량 {p:,} → {c:,}건 ({(c - p) / p:+.0%}) — 직전 대비 급감",
+                  flush=True)
+
     # 급감 가드: 소스 차단/부분 실패로 쪼그라든 결과가 멀쩡한 파일을 덮어쓰는 것을 막는다
     prev = previous_row_count()
     if prev and len(merged) < prev * SHRINK_GUARD_RATIO and not force_write:
@@ -313,6 +390,8 @@ def main(force_write=None):
 
     merged.attrs["failures"] = failures
     merged.attrs["dead_sources"] = dead
+    merged.attrs["sparse_sources"] = sparse
+    merged.attrs["shrunk_sources"] = shrunk
     return merged
 
 

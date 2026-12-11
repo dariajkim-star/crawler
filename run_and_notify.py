@@ -346,6 +346,17 @@ def build_report(merged):
         fail_txt = " · ".join(f"{k} {v}개" for k, v in failures.items())
         lines.append(f":warning: 실패한 키워드: {fail_txt}")
 
+    # 예외 없이 빈손으로 끝난 키워드와, 직전 대비 주저앉은 소스. 둘 다 속도 제한의
+    # 전형적인 모양이고, 예전에는 알림상 완전 성공과 구분되지 않았다.
+    sparse = merged.attrs.get("sparse_sources") or {}
+    if sparse:
+        txt = " · ".join(f"{k} {e}/{a}개" for k, (e, a) in sparse.items())
+        lines.append(f":mag: 0건으로 끝난 키워드: {txt} — 속도제한·차단 의심")
+    shrunk = merged.attrs.get("shrunk_sources") or {}
+    if shrunk:
+        txt = " · ".join(f"{k} {p:,}→{c:,}" for k, (p, c) in shrunk.items())
+        lines.append(f":chart_with_downwards_trend: 직전 대비 급감한 소스: {txt}")
+
     if watch_new:
         lines.append(f"\n:star: *관심 회사 신규 공고 {len(watch_new)}건*")
         for r in sorted(watch_new, key=lambda x: x["점수"], reverse=True)[:5]:
