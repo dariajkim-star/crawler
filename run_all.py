@@ -287,6 +287,13 @@ def main(force_write=None):
 
     start_clock()
 
+    # 크롤러가 실행 중에 쌓는 상태(LinkedIn의 속도 제한 누적 등)를 초기화한다.
+    # 같은 프로세스에서 두 번 돌 수 있다 — 대시보드에서 수동 실행이 가능하다.
+    for _, module, _ in SOURCES:
+        reset = getattr(module, "reset_run_state", None)
+        if callable(reset):
+            reset()
+
     # 소스들을 병렬로 (같은 사이트에 동시 요청하는 게 아니므로 각 사이트 부담은 동일)
     with ThreadPoolExecutor(max_workers=len(SOURCES)) as pool:
         futures = {pool.submit(run_source, name, module, filename): name
