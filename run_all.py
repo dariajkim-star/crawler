@@ -63,8 +63,13 @@ FREEZE_GAP_SEC = 15 * 60
 # 기존 관문으로는 안 걸린다. dead_sources는 소스 전체가 0건일 때만 걸리고,
 # 전체 급감 가드(0.5)는 이번 경우가 직전의 89%여서 통과했다. 0.7로 올려도 못 잡는다.
 # 그래서 '소스별'로, 그리고 '키워드별'로 따로 본다.
-EMPTY_KEYWORD_WARN_RATIO = 0.15  # 키워드의 이 비율 이상이 0건이면 경고
-SOURCE_DROP_WARN_RATIO = 0.35    # 직전 실행 대비 이만큼 줄면 경고
+# 0건 키워드는 비율만으로 보면 오경보가 난다. WWR은 영문 원격 구인 사이트라
+# 한글 키워드 대부분이 원래 0건이고(2026-12-11 실행에서 34/46개), 고용24도
+# 12/46개가 0건이었다. 둘 다 수집량은 직전과 똑같이 317건·599건이었다.
+# 그래서 '0건 키워드가 많다'와 '수집량도 줄었다'가 함께일 때만 경고한다.
+EMPTY_KEYWORD_WARN_RATIO = 0.15  # 키워드의 이 비율 이상이 0건이고,
+SPARSE_NEEDS_DROP_RATIO = 0.15   # 수집량도 이만큼 줄었을 때 경고
+SOURCE_DROP_WARN_RATIO = 0.35    # 수집량만으로도 이만큼 줄면 단독으로 경고
 SOURCE_DROP_MIN_PREV = 100       # 직전이 이보다 적은 소스는 변동폭이 커서 제외
 
 _clock_lock = threading.Lock()
@@ -323,15 +328,6 @@ def main(force_write=None):
     if dead:
         print(f"경고: 소스 {', '.join(dead)} 가 한 건도 수집하지 못했습니다", flush=True)
 
-    # 키워드 단위 0건 감지. 소스는 살아 있는데 상당수 키워드가 빈손으로 끝나는
-    # 경우를 잡는다 — 속도 제한에 걸리면 예외가 없어 이 모양으로만 드러난다.
-    sparse = {}
-    for n, (e, a) in sparse_stats.items():
-        if a and n not in dead and e / a >= EMPTY_KEYWORD_WARN_RATIO:
-            sparse[n] = (e, a)
-            print(f"경고: {n} 키워드 {e}/{a}개({e / a:.0%})가 0건 — 속도제한·차단 의심",
-                  flush=True)
-
     frames = [df for df in frames if not df.empty]
     if not frames:
         raise RuntimeError("모든 소스 크롤링 실패 — all_jobs 파일을 갱신하지 않음")
@@ -376,6 +372,21 @@ def main(force_write=None):
             shrunk[n] = (p, c)
             print(f"경고: {n} 수집량 {p:,} → {c:,}건 ({(c - p) / p:+.0%}) — 직전 대비 급감",
                   flush=True)
+
+    # 키워드 단위 0건 감지. 소스는 살아 있는데 상당수 키워드가 빈손으로 끝나는
+    # 경우를 잡는다 — 속도 제한에 걸리면 예외가 없어 이 모양으로만 드러난다.
+    # 수집량이 함께 줄었을 때만 경고한다. 0건 키워드가 많은 게 평소 모습인
+    # 소스가 있어서(WWR·고용24), 비율만 보면 매 실행 경고가 뜬다.
+    sparse = {}
+    for n, (e, a) in sparse_stats.items():
+        if not a or n in dead or e / a < EMPTY_KEYWORD_WARN_RATIO:
+            continue
+        p, c = prev_src.get(n, 0), cur_src.get(n, 0)
+        if p < SOURCE_DROP_MIN_PREV or c >= p * (1 - SPARSE_NEEDS_DROP_RATIO):
+            continue  # 비교 기준이 없거나, 수집량은 멀쩡하다 (평소 모습)
+        sparse[n] = (e, a)
+        print(f"경고: {n} 키워드 {e}/{a}개({e / a:.0%})가 0건이고 수집량도 "
+              f"{p:,} → {c:,}건 — 속도제한·차단 의심", flush=True)
 
     # 급감 가드: 소스 차단/부분 실패로 쪼그라든 결과가 멀쩡한 파일을 덮어쓰는 것을 막는다
     prev = previous_row_count()

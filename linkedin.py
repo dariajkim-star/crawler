@@ -58,10 +58,15 @@ RETRY_WAIT_BASE = 15
 RETRIES = 4
 
 # 물러서는 시간을 늘린 만큼, 정말 막힌 날에 한 시간을 태우지 않도록 빠져나올
-# 문이 필요하다. 연속으로 이만큼의 키워드가 재시도 소진으로 끝나면 이번 실행에서
-# LinkedIn을 포기한다. 포기한 사실은 run_all의 0건 키워드 감지에 그대로 잡혀
-# 슬랙 알림에 나온다 — 조용히 사라지지 않는다.
-GIVE_UP_AFTER_CUT_SHORT = 5
+# 문이 필요하다. 연속으로 이만큼의 키워드가 '한 건도 못 받고' 재시도 소진으로
+# 끝나면 이번 실행에서 LinkedIn을 포기한다. 포기한 사실은 run_all의 0건 키워드
+# 감지에 그대로 잡혀 슬랙 알림에 나온다 — 조용히 사라지지 않는다.
+#
+# '한 건도 못 받고'가 핵심이다. 40건을 받고 5페이지에서 429를 만난 것은 막힌 게
+# 아니라 깊이 들어가다 제한에 걸린 것이고, 사실 그게 평소 모습이다.
+# (2026-12-11 23:03 실행: 첫 5개 키워드가 전부 중단으로 집계돼 포기했는데
+#  그중 셋은 30·40·40건을 받아둔 상태였다. LinkedIn이 108건으로 주저앉았다.)
+GIVE_UP_AFTER_CUT_SHORT = 8
 
 _throttle_lock = threading.Lock()
 _extra_delay = 0.0       # 429를 보며 늘어나는 추가 대기
@@ -205,10 +210,11 @@ def crawling_data(keyword, max_pages=10, location="South Korea"):
         all_rows.extend(rows)
         time.sleep(page_delay())  # 예의는 국룰
 
-    # 재시도 소진이 연달아 이어지면 사이트가 우리를 막은 것으로 보고 손을 뗀다.
-    # 한 번이라도 끝까지 받아낸 키워드가 나오면 연속 기록은 초기화된다.
+    # 빈손 중단이 연달아 이어지면 사이트가 우리를 막은 것으로 보고 손을 뗀다.
+    # 한 건이라도 받아낸 키워드가 나오면 연속 기록은 초기화된다.
+    blanked = cut_short and not all_rows
     with _throttle_lock:
-        _cut_short_streak = _cut_short_streak + 1 if cut_short else 0
+        _cut_short_streak = _cut_short_streak + 1 if blanked else 0
         give_up = _cut_short_streak >= GIVE_UP_AFTER_CUT_SHORT
         if give_up:
             _given_up = True
