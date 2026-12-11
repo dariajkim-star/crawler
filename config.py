@@ -18,15 +18,19 @@ KEYWORDS = {
     "AX/DX": ["AX", "AI 전환", "디지털전환", "DX"],
     # CRM 플랫폼·비즈니스 분석 직군. "BA" 단독은 너무 짧아 오탐이 많으므로 넣지 않는다.
     #
-    # 채용사이트는 제목이 아니라 공고 본문까지 검색하므로, 'Salesforce' 한 단어로는
+    # 채용사이트는 제목이 아니라 공고 본문까지 검색하므로, 'Salesforce' 한 단어로도
     # "Salesforce 사용 경험 우대"라고 적힌 영업·마케팅 공고가 대부분 딸려온다.
-    # 2026-12-10 수집분 기준 'Salesforce' 249건 중 제목 적중은 16건뿐이었고,
-    # 'SFDC' 44건은 제목 적중 0건이라 제외했다.
-    # 아래 플랫폼 전용어는 영업 공고가 잘 섞이지 않는다. 'Sales Cloud'는 'Sales'
-    # 때문에 영업 공고를 그대로 끌고 와서 넣지 않았다.
+    # 그래도 2026-12-11 수집분 기준 제목 적중 19건으로 이 그룹에서 가장 많이 잡았다.
+    #
+    # 아래 키워드는 넣어 봤다가 2026-12-11에 전부 뺐다. (수확 / 제목 적중)
+    #   SFDC                  44 / 0
+    #   Salesforce Admin       4 / 0   구문이 길어 사이트 검색이 거의 안 걸린다
+    #   Salesforce Developer   2 / 0   동일
+    #   Marketing Cloud      238 / 0   'Cloud'가 클라우드 엔지니어 공고를 끌고 온다
+    #   Service Cloud        179 / 0   동일
+    #   Apex                  79 / 10  적중분이 전부 APEX 브랜드 의류점·학원 공고
+    # 'Sales Cloud'도 'Sales' 때문에 영업 공고를 그대로 끌고 와서 넣지 않았다.
     "CRM/BA": ["Salesforce", "세일즈포스", "CRM",
-               "Salesforce Admin", "Salesforce Developer",
-               "Marketing Cloud", "Service Cloud", "Apex",
                "Business Analyst", "비즈니스 애널리스트"],
 }
 
