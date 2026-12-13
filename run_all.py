@@ -121,6 +121,76 @@ def checkpoint(label):
             f"다음 예약 시각에 처음부터 새로 수집합니다."
         )
 
+# 절전 방어: 크롤링 중에는 Windows가 PC를 재우지 못하게 막는다.
+#
+# 작업 스케줄러는 WakeToRun으로 10:30에 PC를 깨워 주지만, 작업의 동작(VBS)은
+# python을 띄우고 1초 만에 끝난다. 그러면 "아직 할 일이 있다"고 Windows에
+# 알려 주는 주체가 아무도 없어서, 타이머로 깨어난 PC는 곧 다시 잠들고
+# 고아가 된 python만 동결된다. 전원 계획이 '절전 안 함'이어도 이렇게 된다.
+# 2026-11-22(이틀), 12-02(이레), 12-12(418분) 세 번 모두 이 모양이었다.
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+
+_awake_lock = threading.Lock()
+_awake_depth = 0
+
+
+def keep_awake():
+    """자동 절전을 막는다. allow_sleep()과 짝으로 쓴다. 성공하면 True.
+
+    화면은 건드리지 않는다(ES_DISPLAY_REQUIRED를 쓰지 않음) — 모니터는 평소대로 꺼진다.
+    사용자가 직접 재우거나 덮개를 닫는 것은 막지 못하는데, 그건 의도된 절전이고
+    그 경우에도 checkpoint()의 벽시계가 깨어난 뒤 낡은 결과를 버려 준다.
+
+    요청은 부른 스레드에 묶이므로 acquire/release를 같은 스레드에서 해야 한다.
+    main()이 양쪽을 다 부르니 그 조건은 지켜진다.
+    """
+    global _awake_depth
+    with _awake_lock:
+        _awake_depth += 1
+        if _awake_depth > 1:
+            return True            # 이미 걸려 있다
+        try:
+            import ctypes
+
+            ok = ctypes.windll.kernel32.SetThreadExecutionState(
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+        except Exception as e:
+            _awake_depth -= 1
+            print(f"절전 차단 실패 — 그대로 진행합니다 ({type(e).__name__}: {e})",
+                  flush=True)
+            return False
+        if not ok:
+            _awake_depth -= 1
+            print("절전 차단 실패 — 그대로 진행합니다 "
+                  "(SetThreadExecutionState가 0을 반환)", flush=True)
+            return False
+        print("절전 차단 ON — 크롤링이 끝날 때까지 PC를 깨워 둡니다", flush=True)
+        return True
+
+
+def allow_sleep():
+    """절전 차단을 돌려준다. 안 불러도 프로세스가 끝나면 OS가 알아서 해제한다.
+
+    대시보드에서 수동 실행할 때는 서버 프로세스가 계속 살아 있으므로,
+    여기서 돌려주지 않으면 그 PC는 영원히 잠들지 못한다.
+    """
+    global _awake_depth
+    with _awake_lock:
+        if _awake_depth == 0:
+            return
+        _awake_depth -= 1
+        if _awake_depth:
+            return
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+        except Exception:
+            pass
+        print("절전 차단 OFF", flush=True)
+
+
 # 통합 파일에 들어갈 공통 컬럼
 COMMON_COLS = ["출처", "직군", "검색어", "공고 이름", "회사 이름", "회사 위치",
                "게시일", "마감일", "링크", "점수", "워치리스트"]
@@ -283,6 +353,20 @@ def run_source(name, module, filename):
 
 
 def main(force_write=None):
+    """크롤링 한 번. 절전 차단을 걸고 _run()에 넘긴다.
+
+    래퍼로 분리한 이유: _run()에는 중간에 빠져나가는 경로가 여러 개(RunExpired,
+    급감 가드, 예상 못 한 예외) 있어서, 어느 쪽으로 끝나도 절전 차단이 반드시
+    풀리게 하려면 try/finally가 필요하다.
+    """
+    keep_awake()
+    try:
+        return _run(force_write=force_write)
+    finally:
+        allow_sleep()
+
+
+def _run(force_write=None):
     """전체 크롤링 후 통합 파일 저장. 반환한 DataFrame의 .attrs에 실패 요약이 담긴다.
 
     force_write: 급감 가드를 무시하고 덮어쓸지. None이면 환경변수 FORCE_WRITE로 결정.
@@ -388,6 +472,15 @@ def main(force_write=None):
         print(f"경고: {n} 키워드 {e}/{a}개({e / a:.0%})가 0건이고 수집량도 "
               f"{p:,} → {c:,}건 — 속도제한·차단 의심", flush=True)
 
+    # 동결 검사가 급감 가드보다 먼저여야 한다. 동결된 실행은 수집이 중간에 끊겨
+    # 언제나 급감처럼 보이는데, 급감 가드가 먼저 걸리면 원인을 '소스 차단'으로
+    # 잘못 짚고 FORCE_WRITE=1을 권한다 — 그대로 따르면 멀쩡한 파일이 반쪽 결과로
+    # 덮인다. 2026-12-12 실행이 418분 절전 뒤 정확히 그 메시지를 내보냈다.
+    #
+    # 수집이 예산 안에 끝났어도 통합·스코어링 도중에 잠들었다 깨어난 경우가 있어서,
+    # 파일에 손대기 전 마지막 관문으로 여기 둔다.
+    checkpoint("저장 직전")
+
     # 급감 가드: 소스 차단/부분 실패로 쪼그라든 결과가 멀쩡한 파일을 덮어쓰는 것을 막는다
     prev = previous_row_count()
     if prev and len(merged) < prev * SHRINK_GUARD_RATIO and not force_write:
@@ -396,10 +489,6 @@ def main(force_write=None):
             f"소스 차단이나 부분 실패가 의심됩니다. 키워드 실패: {failures}. "
             f"의도한 결과라면 FORCE_WRITE=1 로 다시 실행하세요."
         )
-
-    # 저장 직전 마지막 관문. 수집은 예산 안에 끝났어도 통합·스코어링 도중에
-    # 잠들었다 깨어난 경우가 있어서, 파일에 손대기 전에 한 번 더 본다.
-    checkpoint("저장 직전")
 
     backup_previous()
     print(f"통합 {len(merged)}건 저장", flush=True)
